@@ -169,6 +169,7 @@ pub fn build_router(state: AppState) -> Router {
             http::header::ACCEPT,
             http::header::IF_MATCH,
             http::HeaderName::from_static("x-theme-preferences-if-match"),
+            http::HeaderName::from_static("x-riviamigo-auth-mode"),
         ]))
         .expose_headers([http::header::ETAG])
         .allow_credentials(true);

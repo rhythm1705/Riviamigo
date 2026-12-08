@@ -14,6 +14,7 @@ This document is canonical for the repo-level architecture map. Update it when o
 apps/
   api/          Rust API, ingestion, auth, database access, operational routes
   web/          React SPA, routes, layout, page composition
+  android/      Native Kotlin + Jetpack Compose (Material 3 Expressive) Android app
   docs/         Docusaurus site built directly from the canonical docs tree
 packages/
   dashboards/   dashboard schema, defaults, renderer, widget registry
