@@ -330,3 +330,7 @@ in the expanded, collapsed, and mobile sidebar while preserving a healthy green
 the estimated date and recommendation beside the existing login-repair action.
 Copy must say **estimated**, **renewal**, or **recommended** rather than claiming
 that Rivian guarantees an expiration date.
+
+## Native Android (Material 3 Expressive)
+
+`apps/android/core/designsystem` maps Riviamigo's account-backed themes (`Classic`, `RAD`, and published Theme Studio revisions) directly into Material 3 Expressive (`MaterialExpressiveTheme`, `MotionScheme.expressive()`) alongside `LocalRiviamigoTokens` for status, charging, drive-mode, chart-series (`series-01`..`series-16`), map-route, and `OverviewDriveWave` colors. An optional Android-local **Material You Dynamic Color** toggle in Settings → Appearance may adapt surfaces and primary accent on Android 12+ while keeping semantic status and chart series contrast accessible.

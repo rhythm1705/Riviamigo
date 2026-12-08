@@ -122,6 +122,7 @@ loopback `DATABASE_URL` server; tests otherwise drop their own through
 ```text
 apps/api/          Rust API, ingestion, auth, storage
 apps/web/          React app
+apps/android/      Native Android app (Kotlin, Jetpack Compose, Material 3 Expressive, Navigation 3)
 packages/
   dashboards/      dashboard schema, renderer, widgets, defaults
   hooks/           API client, auth store, React Query hooks

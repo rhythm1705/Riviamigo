@@ -276,6 +276,9 @@ fn transaction() -> Transaction {
         link: false,
         pending_password_hash: None,
         invitation_id: None,
+        client_mode: OidcClientMode::Web,
+        native_code_challenge: None,
+        native_redirect_uri: None,
     }
 }
 

@@ -62,7 +62,7 @@ const sidebars: SidebarsConfig = {
       type: 'category',
       label: 'On your devices',
       collapsed: false,
-      items: ['guides/install-app'],
+      items: ['guides/install-app', 'guides/android-app'],
     },
     {
       type: 'category',

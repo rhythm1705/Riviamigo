@@ -20,6 +20,44 @@ use crate::{
 };
 
 const MIN_PASSWORD_LEN: usize = 12;
+const NATIVE_AUTH_MODE_HEADER: &str = "x-riviamigo-auth-mode";
+const NATIVE_AUTH_MODE_VALUE: &str = "native-token";
+
+fn is_native_token_mode(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(NATIVE_AUTH_MODE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(NATIVE_AUTH_MODE_VALUE))
+}
+
+#[derive(Deserialize)]
+struct NativeRefreshTokenBody {
+    refresh_token: Option<String>,
+}
+
+fn extract_refresh_token(headers: &axum::http::HeaderMap, body: &[u8]) -> Option<String> {
+    if is_native_token_mode(headers) && !body.is_empty() {
+        if let Ok(parsed) = serde_json::from_slice::<NativeRefreshTokenBody>(body) {
+            if let Some(token) = parsed
+                .refresh_token
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+            {
+                return Some(token);
+            }
+        }
+    }
+    headers
+        .get("cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|cookie_str| {
+            cookie_str
+                .split(';')
+                .find_map(|part| part.trim().strip_prefix("refresh_token="))
+                .map(str::to_owned)
+        })
+        .filter(|value| !value.is_empty())
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -44,6 +82,7 @@ pub fn router() -> Router<AppState> {
         .route("/auth/config", get(auth_config))
         .route("/auth/oidc/start", post(oidc_start))
         .route("/auth/oidc/callback", get(oidc_callback))
+        .route("/auth/oidc/exchange", post(oidc_exchange))
 }
 
 pub fn metadata_router() -> Router<AppState> {
@@ -105,6 +144,10 @@ struct InvitationTokenBody {
 #[derive(Deserialize)]
 struct OidcInvitationStartBody {
     token: String,
+    #[serde(default)]
+    client_mode: oidc::OidcClientMode,
+    code_challenge: Option<String>,
+    native_redirect_uri: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -122,6 +165,10 @@ struct ChangePasswordBody {
 #[derive(Deserialize)]
 struct SetPasswordWithOidcBody {
     new_password: String,
+    #[serde(default)]
+    client_mode: oidc::OidcClientMode,
+    code_challenge: Option<String>,
+    native_redirect_uri: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -129,6 +176,25 @@ struct AccessTokenResponse {
     access_token: String,
     expires_in: u64,
     default_vehicle_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refresh_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OidcExchangeBody {
+    exchange_code: String,
+    code_verifier: String,
+    state: String,
+}
+
+#[derive(Serialize)]
+struct OidcExchangeResponse {
+    access_token: String,
+    expires_in: u64,
+    default_vehicle_id: Option<Uuid>,
+    refresh_token: String,
+    link: bool,
+    password_set: bool,
 }
 
 #[derive(Serialize)]
@@ -158,7 +224,30 @@ async fn setup(State(state): State<AppState>) -> Result<Json<SetupResponse>, App
 #[derive(Deserialize)]
 struct OidcStartBody {
     return_to: Option<String>,
+    #[serde(default)]
+    client_mode: oidc::OidcClientMode,
+    code_challenge: Option<String>,
+    native_redirect_uri: Option<String>,
 }
+
+fn parse_native_oidc_options(
+    client_mode: oidc::OidcClientMode,
+    code_challenge: Option<&str>,
+    native_redirect_uri: Option<&str>,
+) -> Result<Option<(String, String)>, AppError> {
+    match client_mode {
+        oidc::OidcClientMode::Web => Ok(None),
+        oidc::OidcClientMode::Native => {
+            let challenge = code_challenge.ok_or_else(|| {
+                AppError::Validation("code_challenge is required for native OIDC".into())
+            })?;
+            let validated_challenge = oidc::validate_code_challenge(challenge)?;
+            let validated_redirect = oidc::validate_native_redirect_uri(native_redirect_uri)?;
+            Ok(Some((validated_challenge, validated_redirect)))
+        }
+    }
+}
+
 async fn auth_config(State(state): State<AppState>) -> Result<Json<serde_json::Value>, AppError> {
     let s = authentication_settings::load_effective(&state.pool, &state.age_key).await?;
     let oidc_ready = s.oidc_enabled && oidc::provider_configuration_ready(&s);
@@ -181,12 +270,18 @@ async fn oidc_start(
     if !oidc_public_start_available(has_super_user) {
         return Err(AppError::NotFound);
     }
+    let native_opts = parse_native_oidc_options(
+        body.client_mode,
+        body.code_challenge.as_deref(),
+        body.native_redirect_uri.as_deref(),
+    )?;
     begin_oidc(
         &state,
         oidc::validate_return_to(body.return_to.as_deref())?,
         None,
         None,
         None,
+        native_opts,
     )
     .await
 }
@@ -217,7 +312,20 @@ async fn oidc_invitation_start(
     if methods == "password" {
         return Err(AppError::Validation("invitation does not allow SSO".into()));
     }
-    begin_oidc(&state, "/".into(), None, None, Some(row.get("id"))).await
+    let native_opts = parse_native_oidc_options(
+        body.client_mode,
+        body.code_challenge.as_deref(),
+        body.native_redirect_uri.as_deref(),
+    )?;
+    begin_oidc(
+        &state,
+        "/".into(),
+        None,
+        None,
+        Some(row.get("id")),
+        native_opts,
+    )
+    .await
 }
 async fn begin_oidc(
     state: &AppState,
@@ -225,11 +333,13 @@ async fn begin_oidc(
     link_user: Option<Uuid>,
     pending_password_hash: Option<String>,
     invitation_id: Option<Uuid>,
+    native_opts: Option<(String, String)>,
 ) -> Result<Response, AppError> {
     tracing::debug!(
         target = "auth.oidc",
         stage = "start",
         link = link_user.is_some(),
+        native = native_opts.is_some(),
         user_id = link_user.as_ref().map(tracing::field::display),
         invitation_id = invitation_id.as_ref().map(tracing::field::display),
         "OIDC flow started"
@@ -246,6 +356,14 @@ async fn begin_oidc(
         authentication_settings::oidc_callback_url(provider_settings.public_base_url.as_deref())?;
     let metadata = oidc::discover(&provider_settings).await?;
     let browser_cookie = oidc::random_token();
+    let (client_mode, native_code_challenge, native_redirect_uri) = match native_opts {
+        Some((challenge, redirect_uri)) => (
+            oidc::OidcClientMode::Native,
+            Some(challenge),
+            Some(redirect_uri),
+        ),
+        None => (oidc::OidcClientMode::Web, None, None),
+    };
     let tx = oidc::Transaction {
         state: oidc::random_token(),
         browser_binding: oidc::browser_binding(&browser_cookie),
@@ -256,6 +374,9 @@ async fn begin_oidc(
         link: link_user.is_some(),
         pending_password_hash,
         invitation_id,
+        client_mode,
+        native_code_challenge,
+        native_redirect_uri,
     };
     let mut c = state.redis.get_multiplexed_async_connection().await?;
     c.set_ex::<_, _, ()>(
@@ -269,6 +390,7 @@ async fn begin_oidc(
         target = "auth.oidc",
         stage = "authorization_prepared",
         link = tx.link,
+        native = matches!(tx.client_mode, oidc::OidcClientMode::Native),
         "OIDC authorization prepared"
     );
     Ok((
@@ -280,7 +402,7 @@ async fn begin_oidc(
                 state.config.allows_insecure_refresh_cookies(),
             ),
         )],
-        Json(serde_json::json!({"authorization_url":u.to_string()})),
+        Json(serde_json::json!({"authorization_url":u.to_string(),"state":tx.state})),
     )
         .into_response())
 }
@@ -347,7 +469,10 @@ async fn oidc_callback(
             ));
         }
     };
-    if cs.as_deref().map(oidc::browser_binding).as_deref() != Some(tx.browser_binding.as_str()) {
+    let is_native = tx.client_mode == oidc::OidcClientMode::Native;
+    if !is_native
+        && cs.as_deref().map(oidc::browser_binding).as_deref() != Some(tx.browser_binding.as_str())
+    {
         tracing::warn!(
             target = "auth.oidc",
             stage = "callback_binding",
@@ -367,6 +492,13 @@ async fn oidc_callback(
             reason = "provider_denied",
             "OIDC provider denied callback"
         );
+        if is_native {
+            return Ok(oidc_native_error_response(
+                tx.native_redirect_uri.as_deref(),
+                &tx.state,
+                "oidc_denied",
+            ));
+        }
         return Ok(oidc_callback_error_response(
             tx.link,
             "oidc_denied",
@@ -470,6 +602,58 @@ async fn oidc_callback(
                     log_callback_failure("password_setup", "setup_failed", error)
                 })?;
         }
+        if is_native {
+            let code_challenge = tx
+                .native_code_challenge
+                .clone()
+                .ok_or(AppError::Unauthorized)?;
+            let exchange_code = oidc::random_token();
+            let exchange_key = format!(
+                "riviamigo:oidc:native_exchange:{}",
+                hex::encode(sha2_hash(&exchange_code))
+            );
+            let record = oidc::NativeExchangeRecord {
+                state: tx.state.clone(),
+                code_challenge,
+                user_id,
+                link: tx.link,
+                password_set: tx.pending_password_hash.is_some(),
+            };
+            let mut redis_conn = state.redis.get_multiplexed_async_connection().await?;
+            redis_conn
+                .set_ex::<_, _, ()>(
+                    exchange_key,
+                    serde_json::to_string(&record).map_err(|e| AppError::Internal(e.into()))?,
+                    60,
+                )
+                .await?;
+            if tx.pending_password_hash.is_none() {
+                SecurityAuditEvent::success(
+                    if tx.link {
+                        "oidc_identity_linked"
+                    } else {
+                        "oidc_login"
+                    },
+                    Some(user_id),
+                )
+                .target("oidc")
+                .record(&state.pool)
+                .await
+                .inspect_err(|error| {
+                    log_callback_failure("success_audit", "record_failed", error)
+                })?;
+            }
+            let base = tx
+                .native_redirect_uri
+                .as_deref()
+                .unwrap_or(oidc::NATIVE_OIDC_REDIRECT_URI);
+            let destination = format!("{base}?exchange_code={exchange_code}&state={}", tx.state);
+            return Ok((
+                StatusCode::SEE_OTHER,
+                [(axum::http::header::LOCATION, destination)],
+            )
+                .into_response());
+        }
         let refresh = issue_refresh_token(&state.pool, user_id)
             .await
             .inspect_err(|error| log_callback_failure("refresh_issue", "issue_failed", error))?;
@@ -531,6 +715,13 @@ async fn oidc_callback(
                     "OIDC callback audit record failed"
                 );
             }
+            if is_native {
+                return Ok(oidc_native_error_response(
+                    tx.native_redirect_uri.as_deref(),
+                    &tx.state,
+                    "oidc_failed",
+                ));
+            }
             Ok(oidc_callback_error_response(
                 tx.link,
                 "oidc_failed",
@@ -538,6 +729,66 @@ async fn oidc_callback(
             ))
         }
     }
+}
+
+fn oidc_native_error_response(redirect_uri: Option<&str>, state: &str, code: &str) -> Response {
+    let base = redirect_uri.unwrap_or(oidc::NATIVE_OIDC_REDIRECT_URI);
+    let destination = format!("{base}?error={code}&state={state}");
+    (
+        StatusCode::SEE_OTHER,
+        [(axum::http::header::LOCATION, destination)],
+    )
+        .into_response()
+}
+
+async fn oidc_exchange(
+    State(state): State<AppState>,
+    Json(body): Json<OidcExchangeBody>,
+) -> Result<Json<OidcExchangeResponse>, AppError> {
+    let exchange_code = body.exchange_code.trim();
+    if exchange_code.is_empty() || body.state.trim().is_empty() {
+        return Err(AppError::Unauthorized);
+    }
+    let key = format!(
+        "riviamigo:oidc:native_exchange:{}",
+        hex::encode(sha2_hash(exchange_code))
+    );
+    let mut redis_conn = state.redis.get_multiplexed_async_connection().await?;
+    let raw: Option<String> = redis_conn.get_del(&key).await?;
+    let Some(raw) = raw else {
+        return Err(AppError::Unauthorized);
+    };
+    let record: oidc::NativeExchangeRecord =
+        serde_json::from_str(&raw).map_err(|_| AppError::Unauthorized)?;
+    if record.state != body.state
+        || !oidc::verify_pkce_verifier(&body.code_verifier, &record.code_challenge)
+    {
+        return Err(AppError::Unauthorized);
+    }
+    let disabled: bool = sqlx::query_scalar("SELECT is_disabled FROM riviamigo.users WHERE id=$1")
+        .bind(record.user_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .unwrap_or(true);
+    if disabled {
+        return Err(AppError::Forbidden);
+    }
+    let default_vehicle_id = get_default_vehicle_id(&state.pool, record.user_id).await?;
+    let (refresh_token, sid) = issue_new_session(&state.pool, record.user_id).await?;
+    let access_token = issue_session_access_token(
+        record.user_id,
+        default_vehicle_id,
+        Some(sid),
+        &state.jwt_keys,
+    )?;
+    Ok(Json(OidcExchangeResponse {
+        access_token,
+        expires_in: 900,
+        default_vehicle_id,
+        refresh_token,
+        link: record.link,
+        password_set: record.password_set,
+    }))
 }
 
 /// Logs one failed OIDC callback stage. Server faults are errors because an
@@ -610,12 +861,18 @@ async fn oidc_link_start(
     if methods == "password" {
         return Err(AppError::Forbidden);
     }
+    let native_opts = parse_native_oidc_options(
+        body.client_mode,
+        body.code_challenge.as_deref(),
+        body.native_redirect_uri.as_deref(),
+    )?;
     begin_oidc(
         &state,
         oidc::validate_return_to(body.return_to.as_deref())?,
         Some(auth.user_id),
         None,
         None,
+        native_opts,
     )
     .await
 }
@@ -647,12 +904,18 @@ async fn oidc_password_start(
             "link SSO before setting an initial password".into(),
         ));
     }
+    let native_opts = parse_native_oidc_options(
+        body.client_mode,
+        body.code_challenge.as_deref(),
+        body.native_redirect_uri.as_deref(),
+    )?;
     begin_oidc(
         &state,
         "/settings?section=account".into(),
         Some(auth.user_id),
         Some(hash_password(&body.new_password)?),
         None,
+        native_opts,
     )
     .await
 }
@@ -1179,6 +1442,7 @@ async fn register(
         2_592_000,
         state.config.allows_insecure_refresh_cookies(),
     );
+    let body_refresh = is_native_token_mode(&headers).then_some(refresh);
     Ok((
         StatusCode::CREATED,
         [(SET_COOKIE, cookie)],
@@ -1186,6 +1450,7 @@ async fn register(
             access_token: token,
             expires_in: 900,
             default_vehicle_id: None,
+            refresh_token: body_refresh,
         }),
     )
         .into_response())
@@ -1313,6 +1578,7 @@ async fn accept_account_invitation(
         2_592_000,
         state.config.allows_insecure_refresh_cookies(),
     );
+    let body_refresh = is_native_token_mode(&headers).then_some(refresh);
     Ok((
         StatusCode::CREATED,
         [(SET_COOKIE, cookie)],
@@ -1320,6 +1586,7 @@ async fn accept_account_invitation(
             access_token: token,
             expires_in: 900,
             default_vehicle_id: None,
+            refresh_token: body_refresh,
         }),
     )
         .into_response())
@@ -1429,12 +1696,14 @@ async fn login(
         2_592_000,
         state.config.allows_insecure_refresh_cookies(),
     );
+    let body_refresh = is_native_token_mode(&headers).then_some(refresh);
     Ok((
         [(SET_COOKIE, cookie)],
         Json(AccessTokenResponse {
             access_token: token,
             expires_in: 900,
             default_vehicle_id,
+            refresh_token: body_refresh,
         }),
     )
         .into_response())
@@ -1443,8 +1712,9 @@ async fn login(
 async fn refresh(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> Result<Response, AppError> {
-    refresh_from_cookie(&state, &headers)
+    refresh_from_request(&state, &headers, &body)
         .await?
         .ok_or(AppError::Unauthorized)
 }
@@ -1452,8 +1722,9 @@ async fn refresh(
 async fn bootstrap(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> Result<Response, AppError> {
-    if let Some(response) = refresh_from_cookie(&state, &headers).await? {
+    if let Some(response) = refresh_from_request(&state, &headers, &body).await? {
         return Ok(response);
     }
 
@@ -1461,22 +1732,16 @@ async fn bootstrap(
     Ok(([(SET_COOKIE, clear_cookie)], StatusCode::NO_CONTENT).into_response())
 }
 
-async fn refresh_from_cookie(
+async fn refresh_from_request(
     state: &AppState,
     headers: &axum::http::HeaderMap,
+    body: &[u8],
 ) -> Result<Option<Response>, AppError> {
-    let Some(cookie_str) = headers.get("cookie").and_then(|v| v.to_str().ok()) else {
+    let Some(token) = extract_refresh_token(headers, body) else {
         return Ok(None);
     };
 
-    let Some(token) = cookie_str.split(';').find_map(|part| {
-        let p = part.trim();
-        p.strip_prefix("refresh_token=")
-    }) else {
-        return Ok(None);
-    };
-
-    let hash = sha2_hash(token);
+    let hash = sha2_hash(&token);
 
     let mut tx = state.pool.begin().await?;
     // Always lock the family first, so a replay cannot race a descendant rotation.
@@ -1579,6 +1844,7 @@ async fn refresh_from_cookie(
         max_age,
         state.config.allows_insecure_refresh_cookies(),
     );
+    let body_refresh = is_native_token_mode(headers).then_some(new_refresh);
 
     Ok(Some(
         (
@@ -1587,6 +1853,7 @@ async fn refresh_from_cookie(
                 access_token,
                 expires_in: 900,
                 default_vehicle_id,
+                refresh_token: body_refresh,
             }),
         )
             .into_response(),
@@ -1596,29 +1863,25 @@ async fn refresh_from_cookie(
 async fn logout(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    if let Some(cookie_str) = headers.get("cookie").and_then(|v| v.to_str().ok()) {
-        if let Some(token) = cookie_str
-            .split(';')
-            .find_map(|p| p.trim().strip_prefix("refresh_token="))
-        {
-            let hash = sha2_hash(token);
-            let mut tx = state.pool.begin().await?;
-            let family = sqlx::query_as::<_, (Uuid, Uuid)>(
-                "SELECT f.id, f.user_id FROM riviamigo.session_families f
-                 JOIN riviamigo.refresh_tokens t ON t.family_id=f.id
-                 WHERE t.token_hash=$1 FOR UPDATE OF f",
-            )
-            .bind(hash.as_slice())
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some((family, _)) = family {
-                crate::services::sessions::revoke_family(&mut tx, family).await?;
-            }
-            tx.commit().await?;
-            if let Some((_, user_id)) = family {
-                tracing::info!(user_id = %user_id, "logout");
-            }
+    if let Some(token) = extract_refresh_token(&headers, &body) {
+        let hash = sha2_hash(&token);
+        let mut tx = state.pool.begin().await?;
+        let family = sqlx::query_as::<_, (Uuid, Uuid)>(
+            "SELECT f.id, f.user_id FROM riviamigo.session_families f
+             JOIN riviamigo.refresh_tokens t ON t.family_id=f.id
+             WHERE t.token_hash=$1 FOR UPDATE OF f",
+        )
+        .bind(hash.as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((family, _)) = family {
+            crate::services::sessions::revoke_family(&mut tx, family).await?;
+        }
+        tx.commit().await?;
+        if let Some((_, user_id)) = family {
+            tracing::info!(user_id = %user_id, "logout");
         }
     }
     let clear_cookie = refresh_cookie("", 0, state.config.allows_insecure_refresh_cookies());
@@ -2641,7 +2904,59 @@ mod tests {
             link: false,
             pending_password_hash: None,
             invitation_id: None,
+            client_mode: oidc::OidcClientMode::Web,
+            native_code_challenge: None,
+            native_redirect_uri: None,
         }
+    }
+
+    #[test]
+    fn native_token_mode_header_and_refresh_extraction() {
+        let mut headers = axum::http::HeaderMap::new();
+        assert!(!is_native_token_mode(&headers));
+        assert_eq!(
+            extract_refresh_token(&headers, br#"{"refresh_token":"body-tok"}"#),
+            None
+        );
+
+        headers.insert(
+            axum::http::header::COOKIE,
+            "refresh_token=cookie-tok".parse().unwrap(),
+        );
+        assert_eq!(
+            extract_refresh_token(&headers, br#"{"refresh_token":"body-tok"}"#).as_deref(),
+            Some("cookie-tok")
+        );
+
+        headers.insert(
+            axum::http::HeaderName::from_static(NATIVE_AUTH_MODE_HEADER),
+            NATIVE_AUTH_MODE_VALUE.parse().unwrap(),
+        );
+        assert!(is_native_token_mode(&headers));
+        assert_eq!(
+            extract_refresh_token(&headers, br#"{"refresh_token":"body-tok"}"#).as_deref(),
+            Some("body-tok")
+        );
+        // Falls back to cookie if native body is empty
+        assert_eq!(
+            extract_refresh_token(&headers, b"").as_deref(),
+            Some("cookie-tok")
+        );
+
+        assert!(
+            parse_native_oidc_options(oidc::OidcClientMode::Web, None, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(parse_native_oidc_options(oidc::OidcClientMode::Native, None, None).is_err());
+        let challenge =
+            oidc::pkce_challenge("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+        let parsed =
+            parse_native_oidc_options(oidc::OidcClientMode::Native, Some(&challenge), None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(parsed.0, challenge);
+        assert_eq!(parsed.1, oidc::NATIVE_OIDC_REDIRECT_URI);
     }
 
     fn test_oidc_identity(email: &str) -> oidc::VerifiedIdentity {

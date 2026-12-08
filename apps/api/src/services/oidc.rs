@@ -140,6 +140,25 @@ type OidcClient<
     HasUserInfoUrl,
 >;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OidcClientMode {
+    #[default]
+    Web,
+    Native,
+}
+
+pub const NATIVE_OIDC_REDIRECT_URI: &str = "riviamigo://auth/oidc-callback";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeExchangeRecord {
+    pub state: String,
+    pub code_challenge: String,
+    pub user_id: uuid::Uuid,
+    pub link: bool,
+    pub password_set: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {
     pub state: String,
@@ -158,6 +177,12 @@ pub struct Transaction {
     pub pending_password_hash: Option<String>,
     #[serde(default)]
     pub invitation_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    pub client_mode: OidcClientMode,
+    #[serde(default)]
+    pub native_code_challenge: Option<String>,
+    #[serde(default)]
+    pub native_redirect_uri: Option<String>,
 }
 
 /// Identity information is constructed only after `openidconnect` has verified
@@ -185,6 +210,48 @@ pub fn browser_binding(cookie_value: &str) -> String {
 
 pub fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+pub fn validate_code_challenge(value: &str) -> Result<String, AppError> {
+    let trimmed = value.trim();
+    if !(43..=128).contains(&trimmed.len())
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(AppError::Validation(
+            "code_challenge must be a valid PKCE S256 challenge".into(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn validate_native_redirect_uri(value: Option<&str>) -> Result<String, AppError> {
+    let redirect = value.unwrap_or(NATIVE_OIDC_REDIRECT_URI).trim();
+    if redirect != NATIVE_OIDC_REDIRECT_URI {
+        return Err(AppError::Validation(
+            "native_redirect_uri is not an allowed application callback".into(),
+        ));
+    }
+    Ok(redirect.to_owned())
+}
+
+pub fn verify_pkce_verifier(verifier: &str, expected_challenge: &str) -> bool {
+    let trimmed = verifier.trim();
+    if !(43..=128).contains(&trimmed.len())
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+    {
+        return false;
+    }
+    let computed = pkce_challenge(trimmed);
+    computed.len() == expected_challenge.len()
+        && computed
+            .bytes()
+            .zip(expected_challenge.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
 }
 
 pub fn validate_return_to(value: Option<&str>) -> Result<String, AppError> {
@@ -907,5 +974,43 @@ mod tests {
                 "accepted {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn native_oidc_redirect_and_pkce_validation() {
+        assert_eq!(
+            validate_native_redirect_uri(None).unwrap(),
+            NATIVE_OIDC_REDIRECT_URI
+        );
+        assert_eq!(
+            validate_native_redirect_uri(Some(NATIVE_OIDC_REDIRECT_URI)).unwrap(),
+            NATIVE_OIDC_REDIRECT_URI
+        );
+        for invalid in [
+            "https://evil.example/cb",
+            "riviamigo://other/callback",
+            "riviamigo://auth/oidc-callback?extra=1",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                validate_native_redirect_uri(Some(invalid)).is_err(),
+                "accepted {invalid}"
+            );
+        }
+
+        let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+        let challenge = pkce_challenge(verifier);
+        assert!(validate_code_challenge(&challenge).is_ok());
+        assert!(verify_pkce_verifier(verifier, &challenge));
+        assert!(!verify_pkce_verifier(
+            "wrong_verifier_of_sufficient_length_0123456789abcdef",
+            &challenge
+        ));
+        assert!(!verify_pkce_verifier("short", &challenge));
+        assert!(validate_code_challenge("too-short").is_err());
+        assert!(
+            validate_code_challenge("invalid+char/padding================================")
+                .is_err()
+        );
     }
 }

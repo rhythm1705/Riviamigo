@@ -73,3 +73,15 @@ pnpm-debug.log*
 
 # pnpm is the repository package manager; do not keep an npm lockfile around.
 package-lock.json
+
+# Android (apps/android)
+apps/android/.gradle/
+apps/android/.idea/
+apps/android/.kotlin/
+apps/android/**/build/
+apps/android/local.properties
+apps/android/**/*.apk
+apps/android/**/*.aab
+apps/android/**/*.jks
+apps/android/**/*.keystore
+apps/android/**/*.hprof

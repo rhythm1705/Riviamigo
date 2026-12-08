@@ -8,6 +8,7 @@ Riviamigo is a self-hosted Rivian telemetry dashboard:
 
 - `apps/api`: Rust + Axum API, ingestion, auth, TimescaleDB access, operational routes
 - `apps/web`: React + TanStack app
+- `apps/android`: Native Kotlin + Jetpack Compose (Material 3 Expressive) Android app
 - `packages/dashboards`: dashboard schema, widget registry, renderer, defaults
 - `packages/ui`: shared primitives, charts, tables, tokens
 - `packages/hooks`: API client, auth state, React Query hooks
