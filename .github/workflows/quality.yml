@@ -2,7 +2,7 @@ name: PR Quality
 
 on:
   pull_request:
-    branches: [main, dev]
+    branches: [main, dev, feat/android-app]
 
 permissions:
   contents: read
