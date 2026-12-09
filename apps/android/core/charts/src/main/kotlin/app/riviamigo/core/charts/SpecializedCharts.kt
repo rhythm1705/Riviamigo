@@ -1,9 +1,18 @@
 package app.riviamigo.core.charts
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -13,13 +22,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import app.riviamigo.core.designsystem.RiviamigoTheme
+import app.riviamigo.core.designsystem.rememberAppHaptics
 import app.riviamigo.core.model.ChargeCurvePoint
 import app.riviamigo.core.model.OwnershipTimelinePoint
 import kotlin.math.ceil
@@ -42,12 +56,12 @@ fun ChargeSessionTraceChart(
     val tokens = RiviamigoTheme.tokens
     val powerSamples = remember(points) {
         points.mapIndexed { idx, p ->
-            ChartSample(x = idx.toDouble(), y = p.powerKw, estimated = p.estimated)
+            ChartSample(x = p.minutesElapsed ?: idx.toDouble(), y = p.resolvedPowerKw, estimated = p.estimated)
         }
     }
     val socSamples = remember(points) {
         points.mapIndexed { idx, p ->
-            ChartSample(x = idx.toDouble(), y = p.resolvedSoc)
+            ChartSample(x = p.minutesElapsed ?: idx.toDouble(), y = p.resolvedSoc)
         }
     }
     val socMin = remember(points) {
@@ -59,7 +73,7 @@ fun ChargeSessionTraceChart(
         (ceil(raw / 10.0) * 10.0).coerceAtMost(100.0).coerceAtLeast(socMin + 10.0)
     }
     val maxKw = remember(points) {
-        ((points.mapNotNull { it.powerKw }.maxOrNull() ?: 10.0) * 1.1).coerceAtLeast(5.0)
+        ((points.mapNotNull { it.resolvedPowerKw }.maxOrNull() ?: 10.0) * 1.1).coerceAtLeast(5.0)
     }
 
     RichTimeSeriesChart(
@@ -103,7 +117,8 @@ fun ChargeSessionTraceChart(
 }
 
 /**
- * Speed Histogram chart (5 mph or 10 km/h bins) with synchronized active-speed highlight.
+ * Speed Histogram chart (5 mph or 10 km/h bins) with synchronized active-speed highlight
+ * and flicker-free interactive touch scrubbing inside a single fixed-height Canvas.
  */
 @Composable
 fun SpeedHistogramChart(
@@ -114,6 +129,7 @@ fun SpeedHistogramChart(
     modifier: Modifier = Modifier,
 ) {
     val tokens = RiviamigoTheme.tokens
+    val haptics = rememberAppHaptics()
     val bins = remember(speeds, binSize) {
         if (speeds.isEmpty()) emptyList()
         else {
@@ -130,25 +146,166 @@ fun SpeedHistogramChart(
         }
     }
     val maxCount = (bins.maxOfOrNull { it.third } ?: 1).coerceAtLeast(1)
+    val totalSamples = speeds.size.coerceAtLeast(1)
+    var localBinIdx by remember(bins.size, speeds.size) { mutableStateOf<Int?>(null) }
+
+    // Stable reveal animation keyed only on data count so scrubbing never replays or flickers
+    var revealTarget by remember(bins.size, speeds.size) { mutableFloatStateOf(0f) }
+    LaunchedEffect(bins.size, speeds.size) { revealTarget = 1f }
+    val reveal by animateFloatAsState(
+        targetValue = revealTarget,
+        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+        label = "speed-hist-reveal",
+    )
+
+    val activeBinIdx = remember(bins, highlightedSpeed, localBinIdx) {
+        when {
+            highlightedSpeed != null && bins.isNotEmpty() ->
+                bins.indexOfFirst { highlightedSpeed >= it.first && highlightedSpeed < it.second }
+                    .let { if (it >= 0) it else if (highlightedSpeed >= bins.last().first) bins.lastIndex else null }
+            else -> localBinIdx
+        }
+    }
 
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Canvas(modifier = Modifier.fillMaxWidth().height(160.dp)) {
-            if (bins.isEmpty()) return@Canvas
-            val gap = 4.dp.toPx()
-            val barW = ((size.width - gap * (bins.size - 1)) / bins.size).coerceAtLeast(4f)
-            bins.forEachIndexed { idx, (lo, hi, count) ->
-                val h = (count.toFloat() / maxCount) * (size.height - 8.dp.toPx())
-                val isActive = highlightedSpeed != null && highlightedSpeed >= lo && highlightedSpeed < hi
-                drawRoundRect(
-                    color = if (isActive) tokens.accent else tokens.statusInfo.copy(alpha = 0.72f),
-                    topLeft = Offset(idx * (barW + gap), size.height - h),
-                    size = Size(barW, h),
-                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
-                )
+        if (bins.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(140.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.size(40.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Speed,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("No speed samples yet", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+            }
+        } else {
+            // Single consistent 175dp Canvas with reused Path — zero per-bar allocations
+            val reusableBarPath = remember { Path() }
+            Box(modifier = Modifier.fillMaxWidth().height(175.dp)) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(bins) {
+                            detectHorizontalDragGestures(
+                                onDragEnd = { localBinIdx = null },
+                                onDragCancel = { localBinIdx = null },
+                                onHorizontalDrag = { change, _ ->
+                                    val idx = ((change.position.x / size.width.coerceAtLeast(1)) * bins.size)
+                                        .toInt()
+                                        .coerceIn(0, bins.lastIndex)
+                                    if (idx != localBinIdx) {
+                                        haptics.scrubTick()
+                                    }
+                                    localBinIdx = idx
+                                },
+                            )
+                        }
+                        .pointerInput(bins) {
+                            detectTapGestures { offset ->
+                                val idx = ((offset.x / size.width.coerceAtLeast(1)) * bins.size)
+                                    .toInt()
+                                    .coerceIn(0, bins.lastIndex)
+                                haptics.scrubTick()
+                                localBinIdx = if (localBinIdx == idx) null else idx
+                            }
+                        },
+                ) {
+                    val topPad = 24.dp.toPx()
+                    val bottomPad = 4.dp.toPx()
+                    val plotH = (size.height - topPad - bottomPad).coerceAtLeast(1f)
+                    val baseY = topPad + plotH
+
+                    // Subtle horizontal gridlines
+                    val gridSteps = 3
+                    for (g in 0..gridSteps) {
+                        val gy = topPad + (plotH / gridSteps) * g
+                        drawLine(
+                            color = tokens.chartGrid,
+                            start = Offset(0f, gy),
+                            end = Offset(size.width, gy),
+                            strokeWidth = 1.dp.toPx(),
+                        )
+                    }
+
+                    val gap = 4.dp.toPx()
+                    val barW = ((size.width - gap * (bins.size - 1)) / bins.size).coerceAtLeast(4f)
+                    val radius = CornerRadius(5.dp.toPx(), 5.dp.toPx())
+                    for (idx in bins.indices) {
+                        val count = bins[idx].third
+                        val rawH = (count.toFloat() / maxCount) * plotH * reveal
+                        if (rawH > 0.5f) {
+                            val left = idx * (barW + gap)
+                            val top = baseY - rawH
+                            val isActive = idx == activeBinIdx
+                            val color = when {
+                                isActive -> tokens.accent
+                                activeBinIdx != null -> tokens.statusInfo.copy(alpha = 0.42f)
+                                else -> tokens.statusInfo.copy(alpha = 0.82f)
+                            }
+                            reusableBarPath.rewind()
+                            reusableBarPath.addRoundRect(
+                                RoundRect(
+                                    rect = Rect(left, top, left + barW, baseY),
+                                    topLeft = radius,
+                                    topRight = radius,
+                                    bottomLeft = CornerRadius.Zero,
+                                    bottomRight = CornerRadius.Zero,
+                                ),
+                            )
+                            drawPath(path = reusableBarPath, color = color)
+                        }
+                    }
+                }
+
+                // Floating bin readout pill inside the fixed-height Box — zero vertical shift
+                val inspectedBin = activeBinIdx?.let { bins.getOrNull(it) }
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = inspectedBin != null,
+                    enter = fadeIn(tween(110)),
+                    exit = fadeOut(tween(110)),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 2.dp, end = 2.dp),
+                ) {
+                    if (inspectedBin != null) {
+                        val pct = (inspectedBin.third * 100.0 / totalSamples).roundToInt()
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.94f),
+                            border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.55f)),
+                        ) {
+                            Text(
+                                text = "${inspectedBin.first.roundToInt()}–${inspectedBin.second.roundToInt()} $unitLabel · $pct%",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = tokens.accent,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("0 $unitLabel", style = MaterialTheme.typography.labelSmall, color = tokens.textTertiary)
+            val midSpeed = ((bins.lastOrNull()?.second ?: 0.0) / 2.0).roundToInt()
+            if (midSpeed > 0) {
+                Text("$midSpeed $unitLabel", style = MaterialTheme.typography.labelSmall, color = tokens.textTertiary)
+            }
             Text(
                 text = "${(bins.lastOrNull()?.second ?: 0.0).roundToInt()} $unitLabel",
                 style = MaterialTheme.typography.labelSmall,
