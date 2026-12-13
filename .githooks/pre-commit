@@ -1,2 +1,23 @@
 #!/bin/sh
-node scripts/local-ci.mjs hook pre-commit
+set -eu
+
+if [ "${SKIP_LOCAL_CI:-0}" = "1" ]; then
+  echo "SKIP_LOCAL_CI=1: local pre-commit verification bypassed." >&2
+  exit 0
+fi
+
+if command -v node >/dev/null 2>&1; then
+  exec node scripts/local-ci.mjs hook pre-commit
+fi
+
+# Fallback when node is not on PATH: run Git hygiene checks natively.
+echo "==> Checking for forbidden tracked files"
+forbidden=$(git ls-files | grep -E '(^|/)(\.codex|\.claude|node_modules|target|dist|coverage|\.turbo|\.playwright-cli)(/|$)|(^|/)(package-lock\.json|test_output\.txt)$|(^|/)[^/]+\.tmp$' || true)
+if [ -n "$forbidden" ]; then
+  echo "Generated or local-only files are tracked:" >&2
+  echo "$forbidden" >&2
+  exit 1
+fi
+
+echo "==> Staged whitespace check"
+git diff --cached --check

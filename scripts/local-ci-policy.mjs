@@ -1,5 +1,33 @@
 /** Paths whose changes need the database-backed API gate before a push. */
 const API_GATE_PATHS = ['apps/api/'];
+/** Paths whose changes trigger Android Gradle unit tests and APK build before a push. */
+const ANDROID_GATE_PATHS = ['apps/android/', '.github/workflows/android-pr.yml'];
+
+function matchesAnyPrefix(path, prefixes) {
+  return prefixes.some((prefix) => (prefix.endsWith('/') ? path.startsWith(prefix) : path === prefix));
+}
+
+/**
+ * Selects which local verification gates should run before a push.
+ *
+ * - `bypass`:    SKIP_LOCAL_CI=1 disables all gates.
+ * - `full`:      RIVIAMIGO_FULL_LOCAL_CI=1 enables every gate.
+ * - `android`:   changes touch `apps/android/` or `.github/workflows/android-pr.yml`.
+ * - `api`:       changes touch `apps/api/`.
+ * - `workspace`: changes touch any file outside `apps/android/` and `apps/api/`.
+ */
+export function selectPrePushGates(env = {}, { changedPaths = [] } = {}) {
+  if (env.SKIP_LOCAL_CI === '1') {
+    return { bypass: true, full: false, android: false, api: false, workspace: false };
+  }
+  const full = env.RIVIAMIGO_FULL_LOCAL_CI === '1';
+  const android = full || changedPaths.some((path) => matchesAnyPrefix(path, ANDROID_GATE_PATHS));
+  const api = full || changedPaths.some((path) => matchesAnyPrefix(path, API_GATE_PATHS));
+  const workspace = full || changedPaths.some(
+    (path) => !matchesAnyPrefix(path, ANDROID_GATE_PATHS) && !matchesAnyPrefix(path, API_GATE_PATHS),
+  );
+  return { bypass: false, full, android, api, workspace };
+}
 
 /**
  * Chooses the verification gate for a Git hook.
