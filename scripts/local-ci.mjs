@@ -3,7 +3,7 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { colorTokenViolations } from './check-color-tokens.mjs';
-import { ghPrCreateArgs, selectHookGate, selectPushBase } from './local-ci-policy.mjs';
+import { ghPrCreateArgs, selectHookGate, selectPrePushGates, selectPushBase } from './local-ci-policy.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 process.env.CARGO_TARGET_DIR ??= join(root, 'apps/api/target-ci-local');
@@ -77,11 +77,18 @@ function colorTokenGuard() {
   }
 }
 
-function hygiene() {
+function hygiene({ stagedOnly = false } = {}) {
   const forbidden = git(['ls-files']).split(/\r?\n/).filter(Boolean).filter((path) =>
     /(^|\/)(\.codex|\.claude|node_modules|target|dist|coverage|\.turbo|\.playwright-cli)(\/|$)|(^|\/)(package-lock\.json|test_output\.txt)$|(^|\/)[^/]+\.tmp$/.test(path));
   if (forbidden.length) throw new Error(`Generated or local-only files are tracked:\n${forbidden.join('\n')}`);
-  run('git', ['diff', '--check', 'HEAD'], { label: 'Repository whitespace check' });
+  if (stagedOnly) {
+    run('git', ['diff', '--cached', '--check'], { label: 'Staged whitespace check' });
+  }
+  run('git', ['diff', '--check', 'HEAD'], { label: 'Working tree whitespace check' });
+  const base = pushBase();
+  if (base?.mergeBase) {
+    run('git', ['diff', '--check', `${base.mergeBase}...HEAD`], { label: `Branch whitespace check (${base.ref})` });
+  }
 }
 
 /**
@@ -102,10 +109,14 @@ function secretScan({ required }) {
   run('gitleaks', ['git', '--no-banner', '--redact', '--config', '.gitleaks.toml', '--log-opts', range, '.'], { label: `Secret scan (gitleaks, ${range})` });
 }
 
-function fastHookChecks() {
-  hygiene();
+function fastHookChecks({ stagedOnly = false } = {}) {
+  hygiene({ stagedOnly });
   secretScan({ required: false });
-  run('node', ['tools/migration-integrity.mjs'], { label: 'Migration integrity' });
+  const base = pushBase();
+  const migrationArgs = base?.mergeBase
+    ? ['tools/migration-integrity.mjs', '--base-ref', base.mergeBase]
+    : ['tools/migration-integrity.mjs'];
+  run('node', migrationArgs, { label: 'Migration integrity' });
 }
 
 function commonChecks({ includeInstall = false, includeBuild = false, apiTests = 'lib', env = {} } = {}) {
@@ -229,9 +240,46 @@ function ciChecks() {
   });
 }
 
+/** Detects Android Studio JBR / SDK defaults on Windows when unset and runs Android PR checks. */
+function androidChecks() {
+  const env = {};
+  if (!process.env.JAVA_HOME && process.platform === 'win32') {
+    const jbr = 'C:\\Program Files\\Android\\Android Studio\\jbr';
+    if (existsSync(jbr)) env.JAVA_HOME = jbr;
+  }
+  if (!process.env.ANDROID_HOME && process.platform === 'win32') {
+    const sdk = join(process.env.LOCALAPPDATA ?? '', 'Android', 'Sdk');
+    if (existsSync(sdk)) env.ANDROID_HOME = sdk;
+  }
+  const gradlew = process.platform === 'win32' ? 'gradlew.bat' : './gradlew';
+  run(gradlew, ['testDebugUnitTest', 'assembleDebug', '--no-daemon', '--stacktrace'], {
+    cwd: join(root, 'apps/android'),
+    env,
+    label: 'Android unit tests & debug APK',
+  });
+}
+
+/** Fast PR Quality, Frontend, and Security checks without rebuilding Docker images. */
+function workspacePrePushChecks() {
+  run('pnpm', ['deps:check'], { label: 'Dependency policy' });
+  run('pnpm', ['peers', 'check'], { label: 'Peer dependencies' });
+  run('pnpm', ['turbo', 'lint'], { label: 'Lint' });
+  colorTokenGuard();
+  run('pnpm', ['turbo', 'typecheck'], { label: 'Typecheck' });
+  run('pnpm', ['docs:check'], { label: 'Documentation check' });
+  run('pnpm', ['compose:check'], { label: 'Compose contract' });
+  run('pnpm', ['release-workflows:check'], { label: 'Release workflow contract' });
+  run('pnpm', ['compose:render-check'], { label: 'Compose render check' });
+  run('pnpm', ['logging:check'], { label: 'Logging conventions' });
+  run('pnpm', ['security:routes'], { label: 'Route security inventory' });
+  run('pnpm', ['dashboards:sync-defaults', '--check'], { label: 'Dashboard default drift' });
+  run('pnpm', ['charts:sync-defaults', '--check'], { label: 'Chart default drift' });
+  run('pnpm', ['test'], { label: 'Workspace tests' });
+}
+
 /** The integration branch (and merge base) the current branch most likely targets. */
 function pushBase() {
-  const candidates = ['origin/dev', 'origin/main'].map((ref) => {
+  const candidates = ['origin/feat/android-app', 'origin/dev', 'origin/main'].map((ref) => {
     const mergeBase = git(['merge-base', 'HEAD', ref]);
     const ahead = mergeBase ? Number.parseInt(git(['rev-list', '--count', `${mergeBase}..HEAD`]), 10) : Number.NaN;
     return { ref, mergeBase, aheadCount: Number.isInteger(ahead) ? ahead : null };
@@ -247,18 +295,37 @@ function changedPathsForPush() {
 }
 
 function hookMode(hook) {
-  const changedPaths = hook === 'pre-push' ? changedPathsForPush() : [];
-  const gate = selectHookGate(process.env, { hook, changedPaths });
-  if (gate === 'bypass') {
+  if (hook !== 'pre-push') {
+    const gate = selectHookGate(process.env, { hook, changedPaths: [] });
+    if (gate === 'bypass') {
+      console.warn('SKIP_LOCAL_CI=1: local verification bypassed.');
+      return;
+    }
+    if (gate === 'full') {
+      ciChecks();
+      androidChecks();
+      return;
+    }
+    fastHookChecks({ stagedOnly: hook === 'pre-commit' });
+    return;
+  }
+
+  const changedPaths = changedPathsForPush();
+  const gates = selectPrePushGates(process.env, { changedPaths });
+  if (gates.bypass) {
     console.warn('SKIP_LOCAL_CI=1: local verification bypassed.');
     return;
   }
-  if (gate === 'full') {
+  if (gates.full) {
     ciChecks();
+    androidChecks();
     return;
   }
+
   fastHookChecks();
-  if (gate === 'api') {
+  if (gates.workspace) workspacePrePushChecks();
+  if (gates.android) androidChecks();
+  if (gates.api) {
     console.log('\nThis push changes apps/api, so the database-backed API checks run before it leaves (set SKIP_LOCAL_CI=1 to bypass in an emergency).');
     withCiDatabase(apiDatabaseChecks);
   }

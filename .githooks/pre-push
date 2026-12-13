@@ -1,2 +1,142 @@
 #!/bin/sh
-node scripts/local-ci.mjs hook pre-push
+set -eu
+
+if [ "${SKIP_LOCAL_CI:-0}" = "1" ]; then
+  echo "SKIP_LOCAL_CI=1: local verification bypassed." >&2
+  exit 0
+fi
+
+if command -v node >/dev/null 2>&1 && command -v pnpm >/dev/null 2>&1; then
+  exec node scripts/local-ci.mjs hook pre-push
+fi
+
+# Fallback when node/pnpm are not on PATH (e.g., Windows Git Bash with Android Studio JBR):
+# still run branch whitespace, secret scan (if available), Android Gradle checks,
+# and fail loudly if non-Android web/API files changed without required toolchains.
+
+resolve_base_sha() {
+  best_mb=""
+  best_count=""
+  for ref in origin/feat/android-app origin/dev origin/main; do
+    mb=$(git merge-base HEAD "$ref" 2>/dev/null || true)
+    if [ -n "$mb" ]; then
+      cnt=$(git rev-list --count "$mb..HEAD" 2>/dev/null || echo "")
+      if [ -n "$cnt" ]; then
+        if [ -z "$best_count" ] || [ "$cnt" -lt "$best_count" ]; then
+          best_count="$cnt"
+          best_mb="$mb"
+        fi
+      fi
+    fi
+  done
+  if [ -n "$best_mb" ]; then
+    printf '%s\n' "$best_mb"
+  else
+    git rev-parse --verify HEAD~1 2>/dev/null || true
+  fi
+}
+
+echo "==> Checking for forbidden tracked files"
+forbidden=$(git ls-files | grep -E '(^|/)(\.codex|\.claude|node_modules|target|dist|coverage|\.turbo|\.playwright-cli)(/|$)|(^|/)(package-lock\.json|test_output\.txt)$|(^|/)[^/]+\.tmp$' || true)
+if [ -n "$forbidden" ]; then
+  echo "Generated or local-only files are tracked:" >&2
+  echo "$forbidden" >&2
+  exit 1
+fi
+
+BASE_SHA=$(resolve_base_sha)
+
+echo "==> Working tree whitespace check"
+git diff --check HEAD
+
+if [ -n "$BASE_SHA" ]; then
+  echo "==> Branch whitespace check ($BASE_SHA...HEAD)"
+  git diff --check "$BASE_SHA"...HEAD
+fi
+
+if command -v gitleaks >/dev/null 2>&1; then
+  range="HEAD~1..HEAD"
+  if [ -n "$BASE_SHA" ]; then
+    range="$BASE_SHA..HEAD"
+  fi
+  echo "==> Secret scan (gitleaks, $range)"
+  gitleaks git --no-banner --redact --config .gitleaks.toml --log-opts "$range" .
+fi
+
+if [ "${RIVIAMIGO_FULL_LOCAL_CI:-0}" = "1" ]; then
+  need_android=1
+  need_api=1
+  need_workspace=1
+else
+  need_android=0
+  need_api=0
+  need_workspace=0
+  if [ -n "$BASE_SHA" ]; then
+    changed_files=$(git diff --name-only "$BASE_SHA"...HEAD)
+  else
+    changed_files=$(git diff-tree --no-commit-id --name-only -r HEAD)
+  fi
+  for f in $changed_files; do
+    case "$f" in
+      apps/android/*|.github/workflows/android-pr.yml)
+        need_android=1
+        ;;
+      apps/api/*)
+        need_api=1
+        ;;
+      *)
+        need_workspace=1
+        ;;
+    esac
+  done
+fi
+
+if [ "$need_workspace" = "1" ]; then
+  echo "Error: non-Android/non-API workspace files changed, but node and pnpm are not on PATH to run PR Quality/Frontend/Security checks locally." >&2
+  echo "Install node + pnpm (or run from a shell with them on PATH, or set SKIP_LOCAL_CI=1 in an emergency)." >&2
+  exit 1
+fi
+
+if [ "$need_api" = "1" ]; then
+  if command -v cargo >/dev/null 2>&1; then
+    echo "==> Rust format check"
+    (cd apps/api && cargo fmt --all --check)
+  fi
+  echo "Error: apps/api changed, so node + pnpm + Docker + PostgreSQL 18 client tools are required for the database-backed API gate before pushing (or set SKIP_LOCAL_CI=1 in an emergency)." >&2
+  exit 1
+fi
+
+if [ "$need_android" = "1" ]; then
+  if [ -z "${JAVA_HOME:-}" ]; then
+    for cand in \
+      "/c/Program Files/Android/Android Studio/jbr" \
+      "C:/Program Files/Android/Android Studio/jbr" \
+      "/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+    do
+      if [ -d "$cand" ]; then
+        export JAVA_HOME="$cand"
+        break
+      fi
+    done
+  fi
+  if [ -z "${ANDROID_HOME:-}" ]; then
+    for cand in \
+      "${LOCALAPPDATA:-}/Android/Sdk" \
+      "${HOME:-}/AppData/Local/Android/Sdk" \
+      "${HOME:-}/Android/Sdk" \
+      "${HOME:-}/Library/Android/sdk"
+    do
+      if [ -n "$cand" ] && [ -d "$cand" ]; then
+        if command -v cygpath >/dev/null 2>&1; then
+          ANDROID_HOME=$(cygpath -w "$cand")
+        else
+          ANDROID_HOME="$cand"
+        fi
+        export ANDROID_HOME
+        break
+      fi
+    done
+  fi
+  echo "==> Android unit tests & debug APK"
+  (cd apps/android && ./gradlew testDebugUnitTest assembleDebug --no-daemon --stacktrace)
+fi

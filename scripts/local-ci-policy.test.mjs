@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ghPrCreateArgs, selectHookGate, selectPushBase } from './local-ci-policy.mjs';
+import { ghPrCreateArgs, selectHookGate, selectPrePushGates, selectPushBase } from './local-ci-policy.mjs';
 
 test('hooks use the fast local gate by default', () => {
   for (const hook of ['pre-commit', 'pre-push']) {
@@ -49,4 +49,40 @@ test('pr:create forwards gh arguments without the pnpm separator', () => {
   assert.deepEqual(ghPrCreateArgs(['--', '--base', 'dev', '--title', 'fix(ci): x']), ['--base', 'dev', '--title', 'fix(ci): x']);
   assert.deepEqual(ghPrCreateArgs(['--base', 'dev']), ['--base', 'dev']);
   assert.deepEqual(ghPrCreateArgs([]), []);
+});
+
+test('selectPrePushGates bypasses all gates when SKIP_LOCAL_CI=1', () => {
+  assert.deepEqual(
+    selectPrePushGates(
+      { SKIP_LOCAL_CI: '1', RIVIAMIGO_FULL_LOCAL_CI: '1' },
+      { changedPaths: ['apps/android/app/build.gradle.kts', 'apps/api/src/main.rs', 'apps/web/src/main.tsx'] },
+    ),
+    { bypass: true, full: false, android: false, api: false, workspace: false },
+  );
+});
+
+test('selectPrePushGates enables every gate when RIVIAMIGO_FULL_LOCAL_CI=1', () => {
+  assert.deepEqual(
+    selectPrePushGates({ RIVIAMIGO_FULL_LOCAL_CI: '1' }, { changedPaths: [] }),
+    { bypass: false, full: true, android: true, api: true, workspace: true },
+  );
+});
+
+test('selectPrePushGates selects only matching scopes from changed paths', () => {
+  assert.deepEqual(
+    selectPrePushGates({}, { changedPaths: ['apps/android/app/build.gradle.kts', '.github/workflows/android-pr.yml'] }),
+    { bypass: false, full: false, android: true, api: false, workspace: false },
+  );
+  assert.deepEqual(
+    selectPrePushGates({}, { changedPaths: ['apps/api/src/routes/auth.rs'] }),
+    { bypass: false, full: false, android: false, api: true, workspace: false },
+  );
+  assert.deepEqual(
+    selectPrePushGates({}, { changedPaths: ['apps/web/src/main.tsx', 'packages/ui/src/index.ts', 'compose/Dockerfile', 'scripts/local-ci.mjs'] }),
+    { bypass: false, full: false, android: false, api: false, workspace: true },
+  );
+  assert.deepEqual(
+    selectPrePushGates({}, { changedPaths: ['apps/android/app/MainActivity.kt', 'apps/api/src/main.rs', 'docs/index.md'] }),
+    { bypass: false, full: false, android: true, api: true, workspace: true },
+  );
 });
